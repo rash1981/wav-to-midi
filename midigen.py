@@ -11,12 +11,26 @@ Pure standard library. WAV is read natively; other formats need `ffmpeg` on PATH
 import argparse, cmath, json, math, os, random, shutil, struct, subprocess
 import sys, tempfile, wave
 
-try:  # optional, more accurate analysis backend
-    import librosa
-    import numpy as np
-    HAVE_LIBROSA = True
-except ImportError:
-    HAVE_LIBROSA = False
+librosa = np = None
+HAVE_LIBROSA = None   # resolved lazily: importing can kill the process (SIGILL) on some CPUs
+
+
+def librosa_available():
+    """Probe the import in a subprocess so a crash can't take this process down."""
+    global librosa, np, HAVE_LIBROSA
+    if HAVE_LIBROSA is None:
+        probe = subprocess.run([sys.executable, "-c", "import librosa, numpy"],
+                               capture_output=True)
+        HAVE_LIBROSA = probe.returncode == 0
+        if not HAVE_LIBROSA and probe.returncode < 0:
+            print("librosa import crashed (signal %d); likely a CPU/wheel mismatch"
+                  % -probe.returncode, file=sys.stderr)
+        if HAVE_LIBROSA:
+            import librosa as _l, numpy as _n
+            librosa, np = _l, _n
+    return HAVE_LIBROSA
+
+
 LIBROSA_MAX_SECONDS = 180
 
 SR = 8000            # analysis sample rate
@@ -538,10 +552,10 @@ def generate(profile, cfg, seed=None):
 # ---------------------------------------------------------------- CLI
 def cmd_analyze(a):
     backend = getattr(a, "backend", "auto")
-    if backend == "librosa" and not HAVE_LIBROSA:
-        sys.exit("librosa backend requested but librosa/numpy are not installed")
+    if backend == "librosa" and not librosa_available():
+        sys.exit("librosa backend unavailable (not installed or crashes on this CPU); use --backend builtin")
     if backend == "auto":
-        backend = "librosa" if HAVE_LIBROSA else "builtin"
+        backend = "librosa" if librosa_available() else "builtin"
     print("backend:", backend, file=sys.stderr)
     results = []
     for f in read_playlist(a.playlist):
