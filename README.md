@@ -15,6 +15,7 @@ inspired by them. Pure Python standard library, no required dependencies.
 ## Requirements
 
 - Python 3.8+
+- Optional: `librosa` + `numpy` for more accurate analysis (see below).
 - `ffmpeg` on your PATH, only for non-WAV input (mp3, flac, ogg, m4a, aac, opus).
   WAV files are read natively.
 
@@ -36,7 +37,11 @@ Synthesizes two test loops, analyzes them and writes a MIDI file.
 python3 midigen.py analyze my_playlist.m3u -o profile.json
 ```
 
-Only the first 90 seconds of each track are analyzed. Tracks that fail to
+Use `--backend auto|librosa|builtin` (default `auto`: librosa if installed,
+otherwise the built-in analyzer). The built-in analyzer reads the first 90
+seconds of each track; librosa reads up to 180 seconds.
+
+Only the first 90 seconds of each track are analyzed by the built-in backend. Tracks that fail to
 decode are skipped with a message.
 
 ### 3. (Optional) Create a config
@@ -59,6 +64,16 @@ python3 midigen.py generate profile.json -c config.json -o out.mid --seed 7
 
 Open `out.mid` in any DAW or MIDI player. Tracks: Drums (channel 10), Bass,
 Chords, Melody.
+
+### Optional: librosa backend
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install librosa numpy soundfile
+```
+
+librosa adds beat tracking, CQT chroma on the harmonic component (better
+key/chord estimates) and better onset detection.
 
 ## Configuration
 
@@ -101,5 +116,5 @@ Example: a half-time, swung D dorian groove using only two tracks:
 
 - Assumes 4/4 time; tempo and key estimates are approximate (a key and its
   relative major/minor can be confused).
-- Analysis uses a pure-Python FFT, so it takes a few seconds per track.
+- The built-in analyzer uses a pure-Python FFT, so it takes a few seconds per track.
 - Output is inspired by, not a transcription of, the source audio.

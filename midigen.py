@@ -11,6 +11,14 @@ Pure standard library. WAV is read natively; other formats need `ffmpeg` on PATH
 import argparse, cmath, json, math, os, random, shutil, struct, subprocess
 import sys, tempfile, wave
 
+try:  # optional, more accurate analysis backend
+    import librosa
+    import numpy as np
+    HAVE_LIBROSA = True
+except ImportError:
+    HAVE_LIBROSA = False
+LIBROSA_MAX_SECONDS = 180
+
 SR = 8000            # analysis sample rate
 FRAME, HOP = 1024, 256
 MAX_SECONDS = 90     # analyze at most this much of each track
@@ -167,9 +175,8 @@ def estimate_tempo(flux):
     return float(best), max(0.0, conf)
 
 
-def rhythm_profile(flux, bpm):
+def rhythm_profile(flux, bpm, fps=SR / HOP):
     """Onset strength per 16th-note step in a 4/4 bar, plus onset density."""
-    fps = SR / HOP
     step = fps * 60.0 / bpm / 4.0
     if not flux:
         return [1 / 16] * 16, 0.0
@@ -193,9 +200,8 @@ def rhythm_profile(flux, bpm):
     return [g / mx for g in grid], hits / max(n, 1)
 
 
-def chord_progression(chroma_frames, tonic, mode, bpm):
+def chord_progression(chroma_frames, tonic, mode, bpm, fps=SR / HOP):
     """Most likely diatonic triad per bar -> list of scale-degree indexes (0-6)."""
-    fps = SR / HOP
     bar = max(1, int(fps * 60.0 / bpm * 4))
     scale = SCALES[mode]
     tri = [[scale[d] % 12, scale[(d + 2) % 7] % 12, scale[(d + 4) % 7] % 12] for d in range(7)]
@@ -209,7 +215,44 @@ def chord_progression(chroma_frames, tonic, mode, bpm):
     return prog
 
 
-def analyze_track(path):
+def analyze_track_librosa(path):
+    """Higher-accuracy analysis: beat tracking, CQT chroma on the harmonic part."""
+    LHOP = 512
+    y, sr = librosa.load(path, sr=22050, mono=True, duration=LIBROSA_MAX_SECONDS)
+    if len(y) < sr * 5:
+        raise RuntimeError("track too short")
+    y_h, y_p = librosa.effects.hpss(y)
+    tempo, _ = librosa.beat.beat_track(y=y_p, sr=sr, hop_length=LHOP)
+    bpm = float(np.atleast_1d(tempo)[0])
+    while bpm < 60:
+        bpm *= 2
+    while bpm > 180:
+        bpm /= 2
+    env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=LHOP)
+    pulse = librosa.beat.plp(onset_envelope=env, sr=sr, hop_length=LHOP)
+    tconf = float(np.clip(np.mean(pulse), 0, 1))
+    chroma = librosa.feature.chroma_cqt(y=y_h, sr=sr, hop_length=LHOP)
+    frames = (chroma / (chroma.sum(axis=0, keepdims=True) + 1e-9)).T.tolist()
+    total = chroma.sum(axis=1).tolist()
+    tonic, mode, kconf = estimate_key(total)
+    fps = sr / LHOP
+    grid, density = rhythm_profile(env.tolist(), bpm, fps)
+    prog = chord_progression(frames, tonic, mode, bpm, fps)
+    rms = librosa.feature.rms(y=y, hop_length=LHOP)[0]
+    dyn = float(np.std(rms) / (np.mean(rms) + 1e-9))
+    tot = sum(total) or 1.0
+    return {
+        "file": os.path.basename(path), "bpm": bpm, "tempo_confidence": round(tconf, 3),
+        "tonic": tonic, "tonic_name": NOTE_NAMES[tonic], "mode": mode,
+        "key_confidence": round(kconf, 3), "rhythm_grid": [round(g, 3) for g in grid],
+        "onset_density": round(density, 3), "dynamics": round(dyn, 3),
+        "chroma": [round(c / tot, 4) for c in total], "progression": prog,
+    }
+
+
+def analyze_track(path, backend="builtin"):
+    if backend == "librosa":
+        return analyze_track_librosa(path)
     x = load_mono(path)
     if len(x) < SR * 5:
         raise RuntimeError("track too short")
@@ -494,11 +537,17 @@ def generate(profile, cfg, seed=None):
 
 # ---------------------------------------------------------------- CLI
 def cmd_analyze(a):
+    backend = getattr(a, "backend", "auto")
+    if backend == "librosa" and not HAVE_LIBROSA:
+        sys.exit("librosa backend requested but librosa/numpy are not installed")
+    if backend == "auto":
+        backend = "librosa" if HAVE_LIBROSA else "builtin"
+    print("backend:", backend, file=sys.stderr)
     results = []
     for f in read_playlist(a.playlist):
         try:
             print("analyzing", f, file=sys.stderr)
-            r = analyze_track(f)
+            r = analyze_track(f, backend)
             print("  -> %.0f BPM, %s %s" % (r["bpm"], r["tonic_name"], r["mode"]), file=sys.stderr)
             results.append(r)
         except Exception as e:
@@ -568,7 +617,9 @@ def cmd_demo(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
-    x = s.add_parser("analyze"); x.add_argument("playlist"); x.add_argument("-o", "--output", default="profile.json"); x.set_defaults(f=cmd_analyze)
+    x = s.add_parser("analyze"); x.add_argument("playlist"); x.add_argument("-o", "--output", default="profile.json")
+    x.add_argument("--backend", choices=["auto", "librosa", "builtin"], default="auto",
+                   help="analysis engine; auto uses librosa when installed"); x.set_defaults(f=cmd_analyze)
     x = s.add_parser("init-config"); x.add_argument("-o", "--output", default="config.json"); x.set_defaults(f=cmd_init)
     x = s.add_parser("generate"); x.add_argument("profile"); x.add_argument("-c", "--config")
     x.add_argument("-o", "--output", default="out.mid"); x.add_argument("--seed", type=int); x.add_argument("--bars", type=int); x.set_defaults(f=cmd_generate)
